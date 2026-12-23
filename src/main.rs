@@ -1,6 +1,7 @@
 //! A small native terminal for Windows 11: tabs, PowerShell, blur behind the text, a theme file, SSH hosts in a menu.
 #![windows_subsystem = "windows"]
 
+mod blocks;
 mod config;
 mod draw;
 mod keys;
@@ -143,7 +144,8 @@ impl Pane {
         let config = Config { default_cursor_style: CursorStyle { shape: CursorShape::Beam, blinking: false }, osc52: alacritty_terminal::term::Osc52::Disabled, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &Size(grid.0, grid.1), proxy.clone())));
         let options = tty::Options {
-            shell: Some(tty::Shell::new(system_file("WindowsPowerShell\\v1.0\\powershell.exe"), vec!["-NoLogo".into()])),
+            shell: Some(tty::Shell::new(system_file("WindowsPowerShell\\v1.0\\powershell.exe"), ["-NoLogo", "-NoExit", "-Command", blocks::SETUP].map(String::from).into())),
+            escape_args: true,
             working_directory: std::env::home_dir(),
             ..Default::default()
         };
@@ -812,6 +814,7 @@ impl App {
             VK_OEM_PLUS if m.alt && m.shift && !m.ctrl => return Some(self.split(false)),
             VK_OEM_MINUS if m.alt && m.shift && !m.ctrl => return Some(self.split(true)),
             _ if m.alt && !m.ctrl && self.arrow(key, m.shift) => {}
+            VK_UP | VK_DOWN if m.ctrl && !m.alt && !m.shift && !mode.contains(TermMode::ALT_SCREEN) && self.jump(key == VK_UP) => {}
             VK_TAB if m.ctrl && !m.alt => self.show((self.active + if m.shift { count - 1 } else { 1 }) % count),
             VK_C if m.ctrl && !m.alt && (m.shift || selected) => self.copy(),
             VK_INSERT if m.ctrl && !m.alt && !m.shift => self.copy(),
@@ -923,6 +926,53 @@ impl App {
         redraw(self.hwnd);
     }
 
+    /// Goes to the command before or after the selected one and selects what it printed, or the command itself when
+    /// that is nothing; false when the shell marks no commands.
+    fn jump(&mut self, up: bool) -> bool {
+        let mut term = self.pane().term.lock();
+        let mut blocks = blocks::blocks(&term);
+        if blocks.is_empty() { return false }
+        blocks.pop_if(|last| last.output.is_none()); // the prompt that waits for a command
+        let here = term.selection.as_ref().and_then(|s| s.to_range(&term)).map(|r| r.start.line);
+        let now = here.and_then(|line| blocks.iter().position(|b| (b.top..=b.bottom).contains(&line)));
+        let next = match now {
+            None if up => blocks.last(),
+            None => None,
+            Some(i) => blocks.get(if up { i.saturating_sub(1) } else { i + 1 }),
+        };
+        if let Some(block) = next {
+            let (from, to) = block.output.unwrap_or((block.top, block.command));
+            let mut selection = Selection::new(SelectionType::Simple, Point::new(from, Column(0)), Side::Left);
+            selection.update(Point::new(to, term.last_column()), Side::Right);
+            term.selection = Some(selection);
+            let offset = term.grid().display_offset() as i32;
+            if block.top.0 + offset < 0 || to.0 + offset >= term.screen_lines() as i32 {
+                term.scroll_display(Scroll::Delta(-block.top.0 - offset)); // to the top; the engine stops at the ends
+            }
+        } else {
+            term.selection = None;
+            term.scroll_display(Scroll::Bottom);
+        }
+        drop(term);
+        redraw(self.hwnd);
+        true
+    }
+
+    /// The command at a pixel that printed something, by its number.
+    fn block_at(&self, at: (i32, i32)) -> Option<String> {
+        let term = self.pane().term.lock();
+        let line = self.place(at, term.grid().display_offset()).0.line;
+        blocks::blocks(&term).into_iter().find(|b| (b.top..=b.bottom).contains(&line) && b.output.is_some()).map(|b| b.id)
+    }
+
+    fn copy_output(&self, id: &str) {
+        let term = self.pane().term.lock();
+        let Some((from, to)) = blocks::blocks(&term).into_iter().find(|b| b.id == id).and_then(|b| b.output) else { return };
+        let text = term.bounds_to_string(Point::new(from, Column(0)), Point::new(to, term.last_column()));
+        drop(term);
+        let _ = set_clipboard(self.hwnd, &text); // another program holds it: the old content stays, as with Copy
+    }
+
     fn copy(&mut self) {
         let text = self.pane().term.lock().selection_to_string();
         if let Some(text) = text.filter(|t| !t.is_empty()) {
@@ -954,6 +1004,8 @@ fn menu(hwnd: HWND) {
     const DROPS: usize = 6;
     const RIGHT: usize = 7;
     const BELOW: usize = 8;
+    const OUTPUT: usize = 9;
+    const BEFORE: usize = 10;
     const COPY: usize = 1;
     const PASTE: usize = 2;
     const THEME: usize = 3;
@@ -965,6 +1017,13 @@ fn menu(hwnd: HWND) {
         let term = app.pane().term.lock(); // once: asking twice in one expression waits for itself
         (app.pane().id, term.selection.as_ref().is_some_and(|s| !s.is_empty()), term.mode().contains(TermMode::ALT_SCREEN), app.tab().panes.len() > 1)
     }) else { return };
+    let mut p = POINT::default();
+    let block = unsafe {
+        let _ = GetCursorPos(&mut p);
+        let mut inside = p;
+        let _ = ScreenToClient(hwnd, &mut inside);
+        with_app(|app| if busy || inside.y < bar_height(hwnd) { None } else { app.block_at((inside.x, inside.y)) }).flatten()
+    };
     let picked = unsafe {
         let (Ok(menu), Ok(ssh)) = (CreatePopupMenu(), CreatePopupMenu()) else { return };
         for (i, host) in hosts.iter().enumerate() {
@@ -977,15 +1036,16 @@ fn menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, CLOSE, if split { w!("C&lose pane\tCtrl+Shift+W") } else { w!("C&lose tab\tCtrl+Shift+W") });
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, on(selected), COPY, w!("&Copy\tCtrl+Shift+C"));
+        let _ = AppendMenuW(menu, on(block.is_some()), OUTPUT, w!("Copy &output of this command"));
         let _ = AppendMenuW(menu, MF_STRING, PASTE, w!("&Paste\tCtrl+V"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, on(!busy), BEFORE, w!("Pre&vious command\tCtrl+Up"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_POPUP | on(!hosts.is_empty() && !busy), ssh.0 as usize, w!("&SSH"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, THEME, w!("Edit &theme"));
         let ticked = if listener().is_some() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, ticked, DROPS, &HSTRING::from(format!("&Drop down with {} (starts with Windows)", key_name())));
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
         let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
         let _ = DestroyMenu(menu);
         picked
@@ -996,6 +1056,8 @@ fn menu(hwnd: HWND) {
         // what the menu was opened on: it may have closed by itself since
         CLOSE => { with_app(|app| if app.pane().id == id { app.close_pane(app.active, id) }); }
         COPY => { with_app(App::copy); }
+        OUTPUT => { with_app(|app| if let Some(block) = block.filter(|_| app.pane().id == id) { app.copy_output(&block) }); }
+        BEFORE => { with_app(|app| app.jump(true)); }
         PASTE => paste(hwnd),
         THEME => edit_theme(hwnd),
         DROPS => toggle_drop_down(hwnd),
