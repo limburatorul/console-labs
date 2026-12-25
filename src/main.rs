@@ -2,10 +2,13 @@
 #![windows_subsystem = "windows"]
 
 mod blocks;
+mod cmd;
 mod config;
 mod draw;
+mod handoff;
 mod keys;
 mod layout;
+mod update;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -14,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Point, Side};
@@ -27,6 +30,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient, ValidateRect};
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Memory::*;
@@ -51,6 +55,10 @@ enum News {
     /// From the pane with this number.
     Term(usize, Event),
     Theme(Theme),
+    /// A version newer than this one is out.
+    Update(update::Release),
+    /// The update did not go through, and why.
+    NotUpdated(String),
 }
 
 static NEWS: Mutex<Vec<News>> = Mutex::new(Vec::new());
@@ -59,7 +67,7 @@ const WM_NEWS: u32 = WM_APP;
 /// Starts the program as the one terminal that drops down on the shortcut, wherever the user is.
 const DROP: &str = "--drop-down";
 /// The name of the hidden window that gets the shortcut; whether it exists tells whether the drop-down is on.
-const LISTENER: PCWSTR = w!("Terminal drop-down");
+const LISTENER: PCWSTR = w!("Console Labs drop-down");
 /// To the listener: the user turned the drop-down off.
 const WM_OFF: u32 = WM_APP + 1;
 
@@ -138,21 +146,39 @@ impl Tab {
 }
 
 impl Pane {
-    fn open(hwnd: HWND, tab: usize, id: usize, rect: Rect, gfx: &Gfx) -> std::io::Result<Pane> {
+    /// PowerShell in a folder, or in the user's own.
+    fn open(hwnd: HWND, tab: usize, id: usize, rect: Rect, gfx: &Gfx, folder: Option<PathBuf>) -> std::io::Result<Pane> {
+        let options = tty::Options {
+            shell: Some(tty::Shell::new(system_file("WindowsPowerShell\\v1.0\\powershell.exe"), vec!["-NoLogo".into(), "-NoExit".into(), "-Command".into(), cmd::setup()])),
+            escape_args: true,
+            working_directory: folder.or_else(std::env::home_dir),
+            ..Default::default()
+        };
+        Pane::start(hwnd, tab, id, rect, gfx, "PowerShell".into(), |size| tty::new(&options, size, 0))
+    }
+
+    /// A console that Windows handed over, in the window's first pane.
+    fn adopt(hwnd: HWND, rect: Rect, gfx: &Gfx, client: handoff::Client) -> std::io::Result<Pane> {
+        let window = hwnd.0 as isize;
+        client.on_end(move || tell(window, News::Term(0, Event::Exit)))?;
+        Pane::start(hwnd, 0, 0, rect, gfx, short_title(client.title.clone()), |size| {
+            let mut pty = client.open();
+            pty.on_resize(size);
+            Ok(pty)
+        })
+    }
+
+    fn start<P: tty::EventedPty + OnResize + Send + 'static>(
+        hwnd: HWND, tab: usize, id: usize, rect: Rect, gfx: &Gfx, title: String, pty: impl FnOnce(WindowSize) -> std::io::Result<P>,
+    ) -> std::io::Result<Pane> {
         let (grid, cell) = (gfx.grid(rect), gfx.cell());
         let proxy = Proxy(hwnd.0 as isize, tab, id);
         let config = Config { default_cursor_style: CursorStyle { shape: CursorShape::Beam, blinking: false }, osc52: alacritty_terminal::term::Osc52::Disabled, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &Size(grid.0, grid.1), proxy.clone())));
-        let options = tty::Options {
-            shell: Some(tty::Shell::new(system_file("WindowsPowerShell\\v1.0\\powershell.exe"), ["-NoLogo", "-NoExit", "-Command", blocks::SETUP].map(String::from).into())),
-            escape_args: true,
-            working_directory: std::env::home_dir(),
-            ..Default::default()
-        };
-        let engine = EventLoop::new(term.clone(), proxy, tty::new(&options, window_size(grid, cell), 0)?, false, false)?;
+        let engine = EventLoop::new(term.clone(), proxy, pty(window_size(grid, cell))?, false, false)?;
         let shell = engine.channel();
         engine.spawn();
-        Ok(Pane { id, term, shell, title: "PowerShell".into(), rect, grid })
+        Ok(Pane { id, term, shell, title, rect, grid })
     }
 
     fn mode(&self) -> TermMode {
@@ -193,6 +219,9 @@ struct App {
     click: (i32, (i32, i32), u32),
     selecting: bool,
     wheel: i32,
+    update: Option<update::Release>,
+    /// The update is being downloaded and installed.
+    updating: bool,
 }
 
 /// What has to wait until the app is no longer borrowed: these run their own message loop or call back into the window.
@@ -201,6 +230,7 @@ enum After {
     Default,
     Menu,
     Paste,
+    Update,
     Say(String),
     Show(SHOW_WINDOW_CMD),
     Move(RECT),
@@ -218,16 +248,27 @@ fn main() -> Result<()> {
     unsafe {
         // the engine looks for a conpty.dll by name: only Windows' and the program's own folder may answer
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)?;
+        // "ignore Ctrl+C" is handed down from whoever started this, and the shells would have it too
+        SetConsoleCtrlHandler(None, false)?;
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
         let instance = GetModuleHandleW(None)?;
-        let drop = std::env::args().nth(1).is_some_and(|a| a == DROP);
+        let asked = std::env::args_os().nth(1).unwrap_or_default();
+        let drop = asked == DROP;
         // nothing but the shortcut until it is first pressed: no window, no shell
         if drop && !wait_for_key()? { return Ok(()) }
+        let handed = if asked == handoff::SERVE {
+            let Some(client) = handoff::wait()? else { return Ok(()) };
+            Some(client)
+        } else {
+            None
+        };
+        let show = handed.as_ref().map_or(SW_SHOWDEFAULT, |client| client.show);
         let class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_IBEAM)?,
-            lpszClassName: w!("TerminalWindow"),
+            hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as _))?,
+            lpszClassName: w!("ConsoleLabsWindow"),
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -252,7 +293,11 @@ fn main() -> Result<()> {
         let size = client(hwnd);
         gfx.resize(size)?;
 
-        let first = match Pane::open(hwnd, 0, 0, gfx.area(size), &gfx) {
+        let first = match handed {
+            Some(client) => Pane::adopt(hwnd, gfx.area(size), &gfx, client),
+            None => Pane::open(hwnd, 0, 0, gfx.area(size), &gfx, Some(PathBuf::from(&asked)).filter(|folder| folder.is_dir())),
+        };
+        let first = match first {
             Ok(pane) => Tab::new(pane),
             Err(e) => {
                 message(hwnd, &no_shell(e), MB_ICONERROR);
@@ -261,10 +306,11 @@ fn main() -> Result<()> {
         };
         let window = hwnd.0 as isize;
         std::thread::spawn(move || watch_theme(window));
+        if update::installed() { std::thread::spawn(move || watch_updates(window)); }
 
         let app = App {
             hwnd, drop, gfx, theme, tabs: vec![first], active: 0, next_id: 1, focused: true, hot: None, pressed: None, moving: None,
-            surrogate: None, click: (0, (0, 0), 0), selecting: false, wheel: 0,
+            surrogate: None, click: (0, (0, 0), 0), selecting: false, wheel: 0, update: None, updating: false,
         };
         APP.with(|slot| *slot.borrow_mut() = Some(app));
         with_app(App::paint);
@@ -272,7 +318,9 @@ fn main() -> Result<()> {
             corners(hwnd, DWMWCP_DONOTROUND);
             summon(hwnd);
         } else {
-            let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
+            with_app(|app| app.name_window());
+            let _ = ShowWindow(hwnd, show);
+            if show == SW_SHOWNORMAL { let _ = SetForegroundWindow(hwnd); }
         }
 
         let mut msg = MSG::default();
@@ -452,7 +500,7 @@ fn start_drop_down() -> std::io::Result<()> {
 /// Turns the drop-down on or off, now and for the next sign-ins.
 fn toggle_drop_down(hwnd: HWND) {
     const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    const NAME: PCWSTR = w!("Terminal drop-down");
+    const NAME: PCWSTR = w!("Console Labs drop-down");
     unsafe {
         if let Some(listener) = listener() {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME); // may be gone already
@@ -475,6 +523,7 @@ fn finish(hwnd: HWND, after: After) {
         After::Nothing | After::Default => {}
         After::Menu => menu(hwnd),
         After::Paste => paste(hwnd),
+        After::Update => update(hwnd),
         After::Say(text) => { message(hwnd, &text, MB_ICONERROR); }
         After::Show(how) => unsafe { let _ = ShowWindow(hwnd, how); },
         After::Move(r) => unsafe {
@@ -488,9 +537,13 @@ impl App {
         let at = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
         match msg {
             WM_NEWS => {
-                let news = std::mem::take(&mut *NEWS.lock().unwrap());
-                news.into_iter().for_each(|n| self.news(n));
                 redraw(self.hwnd);
+                let mut after = After::Nothing;
+                for news in std::mem::take(&mut *NEWS.lock().unwrap()) {
+                    if let News::NotUpdated(why) = &news { after = After::Say(format!("The update was not installed. {why}")) }
+                    self.news(news);
+                }
+                return after;
             }
             WM_SIZE if wp.0 != SIZE_MINIMIZED as usize => {
                 let _ = self.gfx.resize(client(self.hwnd)); // out of memory: the old picture stays
@@ -531,6 +584,7 @@ impl App {
                     match pressed {
                         Some(Zone::Close(i)) => self.close(i),
                         Some(Zone::New) => return self.open(),
+                        Some(Zone::Update) => return After::Update,
                         _ => {}
                     }
                 }
@@ -579,6 +633,8 @@ impl App {
                 self.fit();
             }
             News::Theme(_) => {}
+            News::Update(release) => self.update = Some(release),
+            News::NotUpdated(_) => self.updating = false,
             News::Term(id, event) => {
                 // the pane may be closed by now
                 let Some(place) = self.tabs.iter().position(|t| t.panes.iter().any(|p| p.id == id)) else { return };
@@ -628,7 +684,7 @@ impl App {
     }
 
     fn open(&mut self) -> After {
-        match Pane::open(self.hwnd, self.next_id, self.next_id, self.gfx.area(client(self.hwnd)), &self.gfx) {
+        match Pane::open(self.hwnd, self.next_id, self.next_id, self.gfx.area(client(self.hwnd)), &self.gfx, None) {
             Ok(pane) => {
                 self.next_id += 1;
                 self.tabs.push(Tab::new(pane));
@@ -648,7 +704,7 @@ impl App {
         let Some((_, rect)) = places.into_iter().find(|p| p.0 == id) else { return After::Nothing };
         let (cols, lines) = self.gfx.grid(rect);
         if cols < 10 || lines < 3 { return After::Nothing }
-        match Pane::open(self.hwnd, tab.id, id, rect, &self.gfx) {
+        match Pane::open(self.hwnd, tab.id, id, rect, &self.gfx, None) {
             Ok(pane) => {
                 self.next_id += 1;
                 let tab = &mut self.tabs[self.active];
@@ -755,14 +811,14 @@ impl App {
     }
 
     fn zone(&self, at: (i32, i32)) -> Option<Zone> {
-        draw::zone(at, client(self.hwnd).0 as i32, self.tabs.len(), self.gfx.scale)
+        draw::zone(at, client(self.hwnd).0 as i32, self.tabs.len(), self.update.is_some(), self.gfx.scale)
     }
 
     fn paint(&mut self) {
         if unsafe { IsIconic(self.hwnd) }.as_bool() { return }
         let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
         let titles: Vec<&str> = self.tabs.iter().map(|t| t.pane().title.as_str()).collect();
-        let bar = Bar { tabs: &titles, active: self.active, focused: self.focused, maximized, hot: self.hot };
+        let bar = Bar { tabs: &titles, active: self.active, focused: self.focused, maximized, hot: self.hot, update: self.update.as_ref().map(|_| if self.updating { "Updating…" } else { "Update" }) };
         self.gfx.frame(&self.theme, &bar);
         let tab = &self.tabs[self.active];
         for pane in &tab.panes {
@@ -998,6 +1054,30 @@ fn type_into(id: usize, text: String) {
     with_app(|app| if app.pane().id == id { app.type_in(text) });
 }
 
+fn update(hwnd: HWND) {
+    let Some(release) = with_app(|app| app.update.clone().filter(|_| !app.updating)).flatten() else { return };
+    let question = format!(
+        "Install Console Labs {}? You have {}.\n\nEvery Console Labs window closes, with the programs running in it, and a new one opens.",
+        release.version, update::VERSION,
+    );
+    if message(hwnd, &question, MB_OKCANCEL | MB_ICONQUESTION) != IDOK { return }
+    with_app(|app| app.updating = true);
+    redraw(hwnd);
+    let window = hwnd.0 as isize;
+    std::thread::spawn(move || tell(window, News::NotUpdated(update::install(&release))));
+}
+
+/// Looks for a newer version soon after the start and then once a day; without an answer, again in an hour.
+fn watch_updates(hwnd: isize) {
+    let mut wait = 5;
+    loop {
+        std::thread::sleep(Duration::from_secs(wait));
+        let found = update::check();
+        wait = if found.is_ok() { 24 * 3600 } else { 3600 };
+        if let Ok(Some(release)) = found { tell(hwnd, News::Update(release)) }
+    }
+}
+
 fn menu(hwnd: HWND) {
     const NEW: usize = 4;
     const CLOSE: usize = 5;
@@ -1006,6 +1086,9 @@ fn menu(hwnd: HWND) {
     const BELOW: usize = 8;
     const OUTPUT: usize = 9;
     const BEFORE: usize = 10;
+    const UPDATE: usize = 11;
+    const DEFAULT: usize = 12;
+    const LABS: usize = 13;
     const COPY: usize = 1;
     const PASTE: usize = 2;
     const THEME: usize = 3;
@@ -1013,9 +1096,9 @@ fn menu(hwnd: HWND) {
     let config = std::env::home_dir().map(|h| h.join(".ssh").join("config"));
     let hosts = config::ssh_hosts(&config.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default());
     // ssh is typed at the prompt, so inside a full-screen program there is nowhere to type it
-    let Some((id, selected, busy, split)) = with_app(|app| {
+    let Some((id, selected, busy, split, newer)) = with_app(|app| {
         let term = app.pane().term.lock(); // once: asking twice in one expression waits for itself
-        (app.pane().id, term.selection.as_ref().is_some_and(|s| !s.is_empty()), term.mode().contains(TermMode::ALT_SCREEN), app.tab().panes.len() > 1)
+        (app.pane().id, term.selection.as_ref().is_some_and(|s| !s.is_empty()), term.mode().contains(TermMode::ALT_SCREEN), app.tab().panes.len() > 1, app.update.clone().filter(|_| !app.updating))
     }) else { return };
     let mut p = POINT::default();
     let block = unsafe {
@@ -1042,10 +1125,17 @@ fn menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, on(!busy), BEFORE, w!("Pre&vious command\tCtrl+Up"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_POPUP | on(!hosts.is_empty() && !busy), ssh.0 as usize, w!("&SSH"));
+        let _ = AppendMenuW(menu, on(!busy), LABS, w!("Pro&grams with commands\tlabs"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, THEME, w!("Edit &theme"));
         let ticked = if listener().is_some() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, ticked, DROPS, &HSTRING::from(format!("&Drop down with {} (starts with Windows)", key_name())));
+        let default = handoff::state();
+        let ticked = if default == Some(true) { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(menu, ticked | on(default.is_some()), DEFAULT, w!("Default ter&minal of Windows"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let version = newer.as_ref().map_or(format!("Console Labs {}", update::VERSION), |r| format!("&Update to {}", r.version));
+        let _ = AppendMenuW(menu, on(newer.is_some()), UPDATE, &HSTRING::from(version));
         let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
         let _ = DestroyMenu(menu);
         picked
@@ -1061,14 +1151,17 @@ fn menu(hwnd: HWND) {
         PASTE => paste(hwnd),
         THEME => edit_theme(hwnd),
         DROPS => toggle_drop_down(hwnd),
+        DEFAULT => if let Err(e) = handoff::toggle() { message(hwnd, &format!("The default terminal could not be changed: {e}"), MB_ICONERROR); },
+        UPDATE => update(hwnd),
+        LABS => type_into(id, "labs\r".into()),
         n if n >= HOST => type_into(id, format!("ssh {}\r", hosts[n - HOST])),
         _ => {}
     }
 }
 
-/// The theme sits next to the program.
+/// The user's own file, which updates and uninstalling leave alone.
 fn theme_path() -> PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("theme.conf")
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("ProtagonistLabs").join("Console Labs").join("theme.conf")
 }
 
 fn edit_theme(hwnd: HWND) {
@@ -1081,10 +1174,12 @@ fn edit_theme(hwnd: HWND) {
     unsafe { ShellExecuteW(Some(hwnd), w!("open"), &HSTRING::from(system_file("notepad.exe")), &quoted, None, SW_SHOWNORMAL) };
 }
 
-/// Sleeps until something changes next to the program, then reads the theme again.
+/// Sleeps until something changes in the theme's folder, then reads the theme again.
 fn watch_theme(hwnd: isize) {
     let path = theme_path();
-    let folder = HSTRING::from(path.parent().unwrap_or(&path).as_os_str());
+    let folder = path.parent().unwrap_or(&path);
+    let _ = std::fs::create_dir_all(folder); // without it there is nothing to watch, and writing the theme says why
+    let folder = HSTRING::from(folder.as_os_str());
     unsafe {
         let Ok(change) = FindFirstChangeNotificationW(&folder, false, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME) else { return };
         while WaitForSingleObject(change, INFINITE) == WAIT_OBJECT_0 {
@@ -1165,7 +1260,7 @@ fn window_size(grid: (usize, usize), cell: (i32, i32)) -> WindowSize {
 }
 
 fn message(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("Terminal"), style) }
+    unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("Console Labs"), style) }
 }
 
 /// A full path in System32, so nothing of the same name elsewhere can be started instead.

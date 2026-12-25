@@ -1,10 +1,20 @@
 [package]
-name = "terminal"
-version = "0.1.0"
+name = "console-labs"
+version = "1.0.0"
 edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "ConsoleLabs"
+path = "src/main.rs"
 
 [dependencies]
 alacritty_terminal = { version = "0.26.0", default-features = false }
+# these are in the engine and in `windows` already
+polling = "3"
+regex-automata = "0.4"
+windows-core = "0.62"
 
 [dependencies.windows]
 version = "0.62"
@@ -13,11 +23,16 @@ features = [
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

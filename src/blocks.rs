@@ -5,27 +5,9 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::Term;
 
-const PROMPT: &str = "terminal:prompt/";
-const INPUT: &str = "terminal:input";
-
-/// Run by PowerShell after the user's profile, on the command line, so no double quotes. Wraps the prompt it finds, and
-/// calls it first of all: it may look at how the last command ended. The link opened after the prompt goes on every
-/// letter typed, until the line is read; without PSReadLine nobody would close it, so it is not opened.
-pub const SETUP: &str = "$global:__terminal = @{ n = 0; prompt = $function:prompt; read = $function:PSConsoleHostReadLine }; \
-    function global:prompt { \
-        $text = [string]@(& $__terminal.prompt)[0]; \
-        if (!$text) { $text = 'PS>' }; \
-        $__terminal.n++; \
-        $input_link = if ($__terminal.read) { 'terminal:input' }; \
-        '{0}]8;;terminal:prompt/{1}{0}\\{2}{0}]8;;{3}{0}\\' -f [char]27, $__terminal.n, $text, $input_link \
-    }; \
-    if ($__terminal.read) { \
-        function global:PSConsoleHostReadLine { \
-            $line = & $__terminal.read; \
-            Write-Host -NoNewline ('{0}]8;;{0}\\' -f [char]27); \
-            $line \
-        } \
-    }";
+/// Set by src/shell.ps1; a number follows.
+pub const PROMPT: &str = "terminal:prompt/";
+pub const INPUT: &str = "terminal:input";
 
 #[derive(Debug, PartialEq)]
 pub struct Block {
@@ -90,7 +72,7 @@ mod tests {
     #[test]
     fn finding() {
         let mut term = Term::new(Config::default(), &Size(20, 6), VoidListener);
-        let mut feed = |term: &mut _, text: &str| Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(term, text.as_bytes());
+        let feed = |term: &mut _, text: &str| Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(term, text.as_bytes());
         feed(&mut term, "Welcome\r\n");
         feed(&mut term, &(ask(1, "PS> ", "dir") + "\r\none\r\n\r\ntwo\r\n\r\n"));
         feed(&mut term, &ask(2, "PS> ", "cd"));

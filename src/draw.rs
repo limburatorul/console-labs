@@ -17,12 +17,15 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::{BOOL, Error, HSTRING, Result};
 
+use crate::cmd;
 use crate::config::Theme;
 use crate::layout::Rect;
 
 /// Title bar height and the width of one caption button, at 100% scale.
 pub const BAR: f32 = 36.0;
 pub const BUTTON: f32 = 46.0;
+/// The width of the update button, which is there only when there is an update.
+const UPDATE: f32 = 80.0;
 const PAD: f32 = 8.0;
 
 /// Where to look for a character the theme's font does not have, before asking every font on the PC.
@@ -39,6 +42,8 @@ pub struct Bar<'a> {
     pub maximized: bool,
     /// What is under the mouse.
     pub hot: Option<Zone>,
+    /// What the update button says, when there is one.
+    pub update: Option<&'a str>,
 }
 
 /// A part of the title bar that does something. The tabs' numbers are their places in the row.
@@ -47,25 +52,27 @@ pub enum Zone {
     Tab(usize),
     Close(usize),
     New,
+    Update,
     /// 0 minimize, 1 maximize, 2 close.
     Button(usize),
 }
 
 /// How wide each tab is and how wide the squares with × and + are: tabs share the room there is, and leave some to
 /// move the window by.
-fn tab_sizes(width: i32, tabs: usize, scale: f32) -> (i32, i32) {
+fn tab_sizes(width: i32, tabs: usize, update: bool, scale: f32) -> (i32, i32) {
     let px = |v: f32| (v * scale).round() as i32;
-    let room = width - 3 * px(BUTTON) - px(BAR) - px(48.0);
+    let room = width - 3 * px(BUTTON) - px(BAR) - px(48.0) - if update { px(UPDATE) } else { 0 };
     ((room / tabs.max(1) as i32).clamp(1, px(200.0)), px(BAR))
 }
 
 /// The part of the title bar at a point; none for the empty rest, and below the bar.
-pub fn zone((x, y): (i32, i32), width: i32, tabs: usize, scale: f32) -> Option<Zone> {
+pub fn zone((x, y): (i32, i32), width: i32, tabs: usize, update: bool, scale: f32) -> Option<Zone> {
     let px = |v: f32| (v * scale).round() as i32;
     if x < 0 || x >= width || y < 0 || y >= px(BAR) { return None }
     let from_right = (width - 1 - x) / px(BUTTON);
     if from_right < 3 { return Some(Zone::Button(2 - from_right as usize)) }
-    let (tab, square) = tab_sizes(width, tabs, scale);
+    if update && x >= width - 3 * px(BUTTON) - px(UPDATE) { return Some(Zone::Update) }
+    let (tab, square) = tab_sizes(width, tabs, update, scale);
     let place = (x / tab) as usize;
     if place >= tabs { return (x < tab * tabs as i32 + square).then_some(Zone::New) }
     // a tab too narrow for its name has no ×: it would be hit by mistake
@@ -299,7 +306,7 @@ impl Gfx {
     fn bar(&mut self, theme: &Theme, bar: &Bar) {
         let (width, height, button) = (self.canvas.w, self.px(BAR), self.px(BUTTON));
         let alpha = if bar.focused { 1.0 } else { 0.6 };
-        let (tab, square) = tab_sizes(width, bar.tabs.len(), self.scale);
+        let (tab, square) = tab_sizes(width, bar.tabs.len(), bar.update.is_some(), self.scale);
         for (i, title) in bar.tabs.iter().enumerate() {
             let left = i as i32 * tab;
             let (active, hot) = (i == bar.active, matches!(bar.hot, Some(Zone::Tab(n) | Zone::Close(n)) if n == i));
@@ -319,6 +326,12 @@ impl Gfx {
         let plus = tab * bar.tabs.len() as i32;
         if bar.hot == Some(Zone::New) { self.canvas.fill((plus, 0, plus + square, height), theme.foreground, 0.12) }
         self.icon('\u{E710}', plus + square / 2, height / 2, theme.foreground, alpha);
+
+        if let Some(text) = bar.update {
+            let (left, right, gap) = (width - 3 * button - self.px(UPDATE), width - 3 * button, self.px(6.0));
+            self.canvas.fill((left, gap, right - gap, height - gap), theme.cursor, if bar.hot == Some(Zone::Update) { 0.5 } else { 0.3 });
+            self.label(text, left + self.px(10.0), right - gap, height, theme, alpha);
+        }
 
         let icons = ['\u{E921}', if bar.maximized { '\u{E923}' } else { '\u{E922}' }, '\u{E8BB}'];
         for (i, icon) in icons.into_iter().enumerate() {
@@ -368,6 +381,7 @@ impl Gfx {
         let RenderableContent { display_iter, selection, cursor, display_offset, colors, .. } = term.renderable_content();
         let block = focused && cursor.shape == CursorShape::Block;
         let line = self.px(1.0).max(1);
+        let typed = cmd::colors(term);
         let ((cw, ch), ascent) = (self.text.cell, self.text.ascent);
         let (left, top) = self.origin(pane);
         let rect = |col: usize, row: usize, width: i32| {
@@ -380,7 +394,7 @@ impl Gfx {
             let Some(Point { line: row, column }) = point_to_viewport(display_offset, item.point) else { continue };
             let width = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
 
-            let mut fg = resolve(cell.fg, flags, theme, colors);
+            let mut fg = typed.get(&item.point).map_or_else(|| resolve(cell.fg, flags, theme, colors), |i| indexed(*i, theme, colors));
             let mut bg = (cell.bg != Color::Named(NamedColor::Background)).then(|| resolve(cell.bg, Flags::empty(), theme, colors));
             if flags.contains(Flags::INVERSE) {
                 (fg, bg) = (bg.unwrap_or(theme.background), Some(fg));
@@ -609,18 +623,22 @@ mod tests {
 
     #[test]
     fn zones() {
-        let at = |x, tabs| zone((x, 10), 1000, tabs, 1.0);
+        let at = |x, tabs| zone((x, 10), 1000, tabs, false, 1.0);
         assert_eq!([at(954, 2), at(953, 2), at(907, 2)], [2, 1, 0].map(|i| Some(Zone::Button(i))));
         assert_eq!([at(0, 2), at(163, 2), at(164, 2), at(199, 2), at(200, 2)], [Zone::Tab(0), Zone::Tab(0), Zone::Close(0), Zone::Close(0), Zone::Tab(1)].map(Some));
         assert_eq!([at(400, 2), at(435, 2), at(436, 2)], [Some(Zone::New), Some(Zone::New), None]);
-        assert_eq!([zone((5, 36), 1000, 2, 1.0), zone((-1, 5), 1000, 2, 1.0)], [None, None]);
+        assert_eq!([zone((5, 36), 1000, 2, false, 1.0), zone((-1, 5), 1000, 2, false, 1.0)], [None, None]);
         // crowded: no × to hit by mistake, + still there, and a place left to move the window by
         for tabs in 1..60 {
             let all: Vec<_> = (0..1000).map(|x| at(x, tabs)).collect();
             assert!(all.contains(&Some(Zone::New)) && all.contains(&Some(Zone::Tab(tabs - 1))) && all.contains(&None), "{tabs}");
         }
         assert!(!(0..1000).any(|x| matches!(at(x, 20), Some(Zone::Close(_)))));
-        zone((5, 5), 1, 3, 1.0); // a window with no room at all
+        // the update button is between the room to move the window by and the caption buttons
+        let with = |x| zone((x, 10), 1000, 9, true, 1.0);
+        assert_eq!([with(861), with(782), with(862)], [Some(Zone::Update), Some(Zone::Update), Some(Zone::Button(0))]);
+        assert!(with(781).is_none() && (0..1000).any(|x| with(x) == Some(Zone::New)));
+        zone((5, 5), 1, 3, true, 1.0); // a window with no room at all
     }
 
     #[test]

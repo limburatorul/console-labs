@@ -75,6 +75,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-labs"
+version = "1.0.0"
+dependencies = [
+ "alacritty_terminal",
+ "polling",
+ "regex-automata",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -328,14 +339,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "terminal"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "windows",
 ]
 
 [[package]]
