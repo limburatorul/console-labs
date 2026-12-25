@@ -33,6 +33,8 @@ MinVersion=10.0.22000
 
 ; Open windows are closed, with the shells in them: Setup asks first, and the program asks before it updates itself.
 CloseApplications=force
+; Only the program itself: its OpenConsole.exe ends with it, and Windows fails to close what is already closing.
+CloseApplicationsFilter={#AppExe}
 RestartApplications=no
 
 OutputDir=..\target\dist
