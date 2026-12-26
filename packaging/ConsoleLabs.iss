@@ -89,12 +89,65 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 ; Through explorer.exe, so that nothing started here has Setup's administrator rights. The drop-down was closed with the
-; rest. A silent install is the program updating itself: a window again, too.
+; rest. A silent install is the program updating itself: a window again too, if there was one.
 Filename: "{win}\explorer.exe"; Parameters: """{app}\Drop-down.lnk"""; Flags: nowait; Check: DropsDown
-Filename: "{win}\explorer.exe"; Parameters: """{app}\{#AppExe}"""; Flags: nowait; Check: WizardSilent
+Filename: "{win}\explorer.exe"; Parameters: """{app}\{#AppExe}"""; Flags: nowait; Check: ComesBackOpen
 Filename: "{win}\explorer.exe"; Parameters: """{app}\{#AppExe}"""; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+{ How the app was before Setup closed it, so that a silent install (the app's own update, or Launchpad's) leaves it the same
+  way: a window comes back as a window, a closed app stays closed. }
+function FindWindowExW(Parent, After: HWND; ClassName, Title: Cardinal): HWND; external 'FindWindowExW@user32.dll stdcall';
+function IsWindowVisible(Wnd: HWND): BOOL; external 'IsWindowVisible@user32.dll stdcall';
+function GetWindowTextLengthW(Wnd: HWND): Integer; external 'GetWindowTextLengthW@user32.dll stdcall';
+function GetWindowLongW(Wnd: HWND; Index: Integer): Longint; external 'GetWindowLongW@user32.dll stdcall';
+function GetWindowThreadProcessId(Wnd: HWND; var ProcessId: Cardinal): Cardinal; external 'GetWindowThreadProcessId@user32.dll stdcall';
+function OpenProcess(Access: Cardinal; Inherit: BOOL; ProcessId: Cardinal): THandle; external 'OpenProcess@kernel32.dll stdcall';
+function QueryFullProcessImageNameW(Process: THandle; Flags: Cardinal; Name: String; var Size: Cardinal): BOOL; external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL; external 'CloseHandle@kernel32.dll stdcall';
+
+var
+  WasOpen: Boolean;
+
+procedure NoteWindows(Exe: String);
+var
+  Wnd: HWND;
+  ProcessId, Size: Cardinal;
+  Process: THandle;
+  Name: String;
+begin
+  Wnd := FindWindowExW(0, 0, 0, 0);
+  while Wnd <> 0 do
+  begin
+    ProcessId := 0;
+    GetWindowThreadProcessId(Wnd, ProcessId);
+    Process := OpenProcess($1000, False, ProcessId);  { PROCESS_QUERY_LIMITED_INFORMATION }
+    if Process <> 0 then
+    begin
+      Size := 1024;
+      Name := StringOfChar(' ', Size);
+      if QueryFullProcessImageNameW(Process, 0, Name, Size) then if CompareText(ExtractFileName(Copy(Name, 1, Size)), Exe) = 0 then
+      begin
+        { on the screen or minimized, with a title, and not a tool window (a flyout, a tooltip, a desktop widget) }
+        if IsWindowVisible(Wnd) then if (GetWindowTextLengthW(Wnd) > 0) and ((GetWindowLongW(Wnd, -20) and $80) = 0) then WasOpen := True;
+      end;
+      CloseHandle(Process);
+    end;
+    Wnd := FindWindowExW(0, Wnd, 0, 0);
+  end;
+end;
+
+function ComesBackOpen(): Boolean;
+begin
+  Result := WizardSilent and WasOpen;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  NoteWindows('{#AppExe}');
+  Result := '';
+end;
+
 function DropsDown(): Boolean;
 begin
   Result := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Console Labs drop-down');
@@ -151,7 +204,7 @@ procedure StartAgain();
 var
   ResultCode: Integer;
 begin
-  if UpdateBegun and not UpdateIsIn and FileExists(ExpandConstant('{app}\{#AppExe}')) then
+  if UpdateBegun and WasOpen and not UpdateIsIn and FileExists(ExpandConstant('{app}\{#AppExe}')) then
   begin
     ExecAsOriginalUser(ExpandConstant('{win}\explorer.exe'), '"' + ExpandConstant('{app}\{#AppExe}') + '"', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
   end;
