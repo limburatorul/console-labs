@@ -36,8 +36,9 @@ takes some 12 MB of memory with a shell open (the shell's own not counted).
 | Ctrl+Up, Ctrl+Down | the command before, the command after |
 | Ctrl+Shift+C, Ctrl+V | copy, paste (Ctrl+C copies too while something is selected) |
 | Shift+Page Up, Shift+Page Down | scroll |
+| right click | paste; copy, while something is selected |
 
-Everything else is in the right-click menu.
+Everything else is in the menu: Ctrl+right click, or a right click on the bar with the tabs.
 
 Free, MIT licence. Windows 11, x64. In English for now.
 

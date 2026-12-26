@@ -615,9 +615,10 @@ impl App {
             }
             WM_RBUTTONDOWN if at.1 >= bar_height(self.hwnd) => {
                 self.focus_at(at);
-                self.report(self.pane(), 2, at, true);
+                // as in Windows Terminal: copies what is selected, else pastes; Ctrl keeps the menu, as in PuTTY
+                if !self.report(self.pane(), 2, at, true) && !mods().ctrl && !self.copy() { return After::Paste }
             }
-            WM_RBUTTONUP => if at.1 < bar_height(self.hwnd) || !self.report(self.pane(), 2, at, false) { return After::Menu },
+            WM_RBUTTONUP => if at.1 < bar_height(self.hwnd) || (!self.report(self.pane(), 2, at, false) && mods().ctrl) { return After::Menu },
             WM_MOUSEWHEEL => self.scroll_wheel((wp.0 >> 16) as i16 as i32, at),
             _ => return After::Default,
         }
@@ -872,8 +873,8 @@ impl App {
             _ if m.alt && !m.ctrl && self.arrow(key, m.shift) => {}
             VK_UP | VK_DOWN if m.ctrl && !m.alt && !m.shift && !mode.contains(TermMode::ALT_SCREEN) && self.jump(key == VK_UP) => {}
             VK_TAB if m.ctrl && !m.alt => self.show((self.active + if m.shift { count - 1 } else { 1 }) % count),
-            VK_C if m.ctrl && !m.alt && (m.shift || selected) => self.copy(),
-            VK_INSERT if m.ctrl && !m.alt && !m.shift => self.copy(),
+            VK_C if m.ctrl && !m.alt && (m.shift || selected) => { self.copy(); }
+            VK_INSERT if m.ctrl && !m.alt && !m.shift => { self.copy(); }
             VK_V if m.ctrl && !m.alt => return Some(After::Paste),
             VK_INSERT if m.shift && !m.alt && !m.ctrl => return Some(After::Paste),
             VK_PRIOR | VK_NEXT | VK_HOME | VK_END if m.shift && !m.ctrl && !m.alt && !mode.contains(TermMode::ALT_SCREEN) => {
@@ -1029,12 +1030,13 @@ impl App {
         let _ = set_clipboard(self.hwnd, &text); // another program holds it: the old content stays, as with Copy
     }
 
-    fn copy(&mut self) {
+    /// False when there was nothing to copy.
+    fn copy(&mut self) -> bool {
         let text = self.pane().term.lock().selection_to_string();
-        if let Some(text) = text.filter(|t| !t.is_empty()) {
-            if set_clipboard(self.hwnd, &text).is_ok() { self.pane().term.lock().selection = None }
-            redraw(self.hwnd);
-        }
+        let Some(text) = text.filter(|t| !t.is_empty()) else { return false };
+        if set_clipboard(self.hwnd, &text).is_ok() { self.pane().term.lock().selection = None }
+        redraw(self.hwnd);
+        true
     }
 }
 

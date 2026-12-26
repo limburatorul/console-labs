@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "console-labs"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "alacritty_terminal",
  "polling",
