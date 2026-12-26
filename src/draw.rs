@@ -27,6 +27,10 @@ pub const BUTTON: f32 = 46.0;
 /// The width of the update button, which is there only when there is an update.
 const UPDATE: f32 = 80.0;
 const PAD: f32 = 8.0;
+/// The height of the update's bar along the bottom, and the widths of its two buttons.
+pub const STRIP: f32 = 44.0;
+const INSTALL: f32 = 150.0;
+const LATER: f32 = 70.0;
 
 /// Where to look for a character the theme's font does not have, before asking every font on the PC.
 // ponytail: one order for everyone, so Chinese shapes win for shared Han characters; follow the Windows language if a Japanese user minds
@@ -44,6 +48,8 @@ pub struct Bar<'a> {
     pub hot: Option<Zone>,
     /// What the update button says, when there is one.
     pub update: Option<&'a str>,
+    /// The bar along the bottom: what it says, what is new (or why not), and what its first button says.
+    pub strip: Option<(&'a str, &'a str, &'a str)>,
 }
 
 /// A part of the title bar that does something. The tabs' numbers are their places in the row.
@@ -53,6 +59,8 @@ pub enum Zone {
     Close(usize),
     New,
     Update,
+    /// "Later", in the bar along the bottom.
+    Later,
     /// 0 minimize, 1 maximize, 2 close.
     Button(usize),
 }
@@ -79,11 +87,28 @@ pub fn zone((x, y): (i32, i32), width: i32, tabs: usize, update: bool, scale: f3
     Some(if tab >= 2 * square && x % tab >= tab - square { Zone::Close(place) } else { Zone::Tab(place) })
 }
 
+/// Where the two buttons of the bar along the bottom are: install, later.
+fn strip_buttons((width, height): (i32, i32), scale: f32) -> [Rect; 2] {
+    let px = |v: f32| (v * scale).round() as i32;
+    let (top, bottom) = (height - px(STRIP) + px(7.0), height - px(7.0));
+    let later = width - px(PAD);
+    let install = later - px(LATER) - px(6.0);
+    [(install - px(INSTALL), top, install, bottom), (later - px(LATER), top, later, bottom)]
+}
+
+/// The button of the bar along the bottom under a point.
+pub fn strip_zone((x, y): (i32, i32), size: (i32, i32), scale: f32) -> Option<Zone> {
+    let at = strip_buttons(size, scale).iter().position(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)?;
+    Some([Zone::Update, Zone::Later][at])
+}
+
 pub struct Gfx {
     hwnd: HWND,
     canvas: Canvas,
     text: Text,
     pub scale: f32,
+    /// The bar along the bottom is there: the panes end above it.
+    pub strip: bool,
 }
 
 /// The bitmap a frame is drawn into: 32 bits a pixel, colours already multiplied by their alpha.
@@ -214,7 +239,7 @@ fn over(under: u32, c: Rgb, a: u32) -> u32 {
 
 impl Gfx {
     pub fn new(hwnd: HWND, size: (u32, u32), scale: f32, theme: &Theme) -> Result<Gfx> {
-        Ok(Gfx { hwnd, canvas: Canvas::new(size)?, text: Text::new(theme, scale)?, scale })
+        Ok(Gfx { hwnd, canvas: Canvas::new(size)?, text: Text::new(theme, scale)?, scale, strip: false })
     }
 
     pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
@@ -239,7 +264,8 @@ impl Gfx {
     /// What a window this big has for its panes, under the title bar.
     pub fn area(&self, size: (u32, u32)) -> Rect {
         let bar = self.px(BAR);
-        (0, bar, size.0 as i32, (size.1 as i32).max(bar))
+        let under = if self.strip { self.px(STRIP) } else { 0 };
+        (0, bar, size.0 as i32, (size.1 as i32 - under).max(bar))
     }
 
     /// Where the text of a pane starts: a pane under another keeps a little away from the line between them.
@@ -267,6 +293,24 @@ impl Gfx {
     pub fn frame(&mut self, theme: &Theme, bar: &Bar) {
         self.canvas.pixels().fill(premultiply(theme.background, (theme.opacity * 255.0).round() as u32));
         self.bar(theme, bar);
+        if let Some(said) = bar.strip { self.strip(theme, said, bar.hot) }
+    }
+
+    fn strip(&mut self, theme: &Theme, (heading, notes, install): (&str, &str, &str), hot: Option<Zone>) {
+        let (width, height) = (self.canvas.w, self.canvas.h);
+        let top = height - self.px(STRIP);
+        self.canvas.fill((0, top, width, height), theme.cursor, 0.14);
+        let buttons = strip_buttons((width, height), self.scale);
+        let (mid, end, left) = (top + self.px(STRIP) / 2, buttons[0].0 - self.px(12.0), self.px(12.0));
+        self.label(heading, left, end, mid, theme, 1.0);
+        let after = left + heading.chars().map(|c| self.text.bar_letter(c, self.scale).1).sum::<f32>() as i32 + self.px(14.0);
+        if end - after > self.px(60.0) { self.label(notes, after, end, mid, theme, 0.65) }
+        for (i, (rect, text)) in buttons.into_iter().zip([install, "Later"]).enumerate() {
+            let lit = hot == Some([Zone::Update, Zone::Later][i]);
+            self.canvas.fill(rect, theme.cursor, [0.4, 0.16][i] + if lit { 0.15 } else { 0.0 });
+            let wide: f32 = text.chars().map(|c| self.text.bar_letter(c, self.scale).1).sum();
+            self.label(text, (rect.0 + rect.2 - wide.ceil() as i32) / 2 - 1, rect.2, mid, theme, 1.0);
+        }
     }
 
     /// A pane's text. `marked` puts a border around the one that gets the keys, when there are others.
@@ -314,7 +358,7 @@ impl Gfx {
             if active { self.canvas.fill((left, 0, left + tab, self.px(2.0)), theme.cursor, alpha) }
             let closes = tab >= 2 * square;
             let end = left + tab - if closes { square } else { self.px(4.0) };
-            self.label(title, left + self.px(if closes { 12.0 } else { 6.0 }), end, height, theme, if active { alpha } else { alpha * 0.7 });
+            self.label(title, left + self.px(if closes { 12.0 } else { 6.0 }), end, height / 2, theme, if active { alpha } else { alpha * 0.7 });
             if closes && (active || hot) {
                 if bar.hot == Some(Zone::Close(i)) {
                     let gap = square / 5;
@@ -330,7 +374,7 @@ impl Gfx {
         if let Some(text) = bar.update {
             let (left, right, gap) = (width - 3 * button - self.px(UPDATE), width - 3 * button, self.px(6.0));
             self.canvas.fill((left, gap, right - gap, height - gap), theme.cursor, if bar.hot == Some(Zone::Update) { 0.5 } else { 0.3 });
-            self.label(text, left + self.px(10.0), right - gap, height, theme, alpha);
+            self.label(text, left + self.px(10.0), right - gap, height / 2, theme, alpha);
         }
 
         let icons = ['\u{E921}', if bar.maximized { '\u{E923}' } else { '\u{E922}' }, '\u{E8BB}'];
@@ -358,7 +402,7 @@ impl Gfx {
     }
 
     /// A tab's name, cut with "…" where it does not fit.
-    fn label(&mut self, name: &str, left: i32, end: i32, height: i32, theme: &Theme, alpha: f32) {
+    fn label(&mut self, name: &str, left: i32, end: i32, mid: i32, theme: &Theme, alpha: f32) {
         let name: Vec<char> = name.chars().filter(|c| !c.is_control()).collect();
         let mut width = |c: &char| self.text.bar_letter(*c, self.scale).1;
         let (room, dots) = ((end - left) as f32, width(&'…'));
@@ -372,7 +416,7 @@ impl Gfx {
         let mut pen = left as f32;
         for c in shown.iter().chain((!whole).then_some(&'…')) {
             let (layers, advance) = self.text.bar_letter(*c, self.scale);
-            self.canvas.letter(layers, pen.round() as i32, height / 2 + (4.5 * self.scale) as i32, theme.foreground, alpha);
+            self.canvas.letter(layers, pen.round() as i32, mid + (4.5 * self.scale) as i32, theme.foreground, alpha);
             pen += *advance;
         }
     }
@@ -639,6 +683,43 @@ mod tests {
         assert_eq!([with(861), with(782), with(862)], [Some(Zone::Update), Some(Zone::Update), Some(Zone::Button(0))]);
         assert!(with(781).is_none() && (0..1000).any(|x| with(x) == Some(Zone::New)));
         zone((5, 5), 1, 3, true, 1.0); // a window with no room at all
+    }
+
+    #[test]
+    fn the_bar_at_the_bottom_has_two_buttons() {
+        let at = |x, y| strip_zone((x, y), (1000, 600), 1.0);
+        assert_eq!([at(800, 578), at(950, 578)], [Some(Zone::Update), Some(Zone::Later)]);
+        assert_eq!([at(100, 578), at(800, 540), at(999, 578)], [None, None, None]);
+    }
+
+    /// `CONSOLELABS_SHOTS=<folder> cargo test shots -- --ignored`: the window with its bar, drawn to files; nothing
+    /// is shown.
+    #[test]
+    #[ignore = "for pictures"]
+    fn shots_of_the_bar() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        let folder = std::path::PathBuf::from(std::env::var("CONSOLELABS_SHOTS").unwrap());
+        for (name, theme) in [("dark", Theme::parse("opacity = 100")), ("light", Theme::parse("opacity = 100\nbackground = #ffffff\nforeground = #1f2328\ncursor = #0969da"))] {
+            let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("Static"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.unwrap();
+            let (width, height) = (1280, 420);
+            let mut gfx = Gfx::new(hwnd, (width, height), 1.5, &theme).unwrap();
+            gfx.strip = true;
+            for (what, strip, update) in [
+                ("bar", Some(("Version 1.0.4 is ready", "Links open with Ctrl and a click.", "Install and restart")), None),
+                ("bar-not-installed", Some(("Update not installed", "The installer stopped (code 2).", "Install and restart")), None),
+                ("bar-later", None, Some("Update")),
+            ] {
+                gfx.frame(&theme, &Bar { tabs: &["PowerShell"], active: 0, focused: true, maximized: false, hot: None, update, strip });
+                let pixels = gfx.canvas.pixels();
+                let mut file = b"BM".to_vec();
+                file.extend((54 + pixels.len() as u32 * 4).to_le_bytes());
+                for part in [0, 54, 40, width, (-(height as i32)) as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] { file.extend(part.to_le_bytes()) }
+                file.extend(pixels.iter().flat_map(|p| p.to_le_bytes()));
+                std::fs::write(folder.join(format!("{what}-{name}.bmp")), file).unwrap();
+            }
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
     }
 
     #[test]

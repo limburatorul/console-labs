@@ -4,6 +4,7 @@
 mod blocks;
 mod cmd;
 mod config;
+mod dialog;
 mod draw;
 mod handoff;
 mod keys;
@@ -55,8 +56,10 @@ enum News {
     /// From the pane with this number.
     Term(usize, Event),
     Theme(Theme),
-    /// A version newer than this one is out.
+    /// A version newer than this one is downloaded and waits.
     Update(update::Release),
+    /// "Later" was pressed in the bar along the bottom.
+    Later,
     /// The update did not go through, and why.
     NotUpdated(String),
 }
@@ -222,6 +225,10 @@ struct App {
     update: Option<update::Release>,
     /// The update is being downloaded and installed.
     updating: bool,
+    /// "Later": the bar is folded into the title bar's button and the menu.
+    later: bool,
+    /// Why the last installing did not happen, said in the bar.
+    failed: Option<String>,
 }
 
 /// What has to wait until the app is no longer borrowed: these run their own message loop or call back into the window.
@@ -300,7 +307,7 @@ fn main() -> Result<()> {
         let first = match first {
             Ok(pane) => Tab::new(pane),
             Err(e) => {
-                message(hwnd, &no_shell(e), MB_ICONERROR);
+                message(hwnd, &no_shell(e));
                 return Ok(());
             }
         };
@@ -310,7 +317,7 @@ fn main() -> Result<()> {
 
         let app = App {
             hwnd, drop, gfx, theme, tabs: vec![first], active: 0, next_id: 1, focused: true, hot: None, pressed: None, moving: None,
-            surrogate: None, click: (0, (0, 0), 0), selecting: false, wheel: 0, update: None, updating: false,
+            surrogate: None, click: (0, (0, 0), 0), selecting: false, wheel: 0, update: None, updating: false, later: false, failed: None,
         };
         APP.with(|slot| *slot.borrow_mut() = Some(app));
         with_app(App::paint);
@@ -418,7 +425,7 @@ fn listener() -> Option<HWND> {
 /// Win and the key under Esc, whatever the keyboard's language puts on it.
 fn claim_key(hwnd: HWND) -> bool {
     let claimed = unsafe { RegisterHotKey(Some(hwnd), 1, MOD_WIN | MOD_NOREPEAT, MapVirtualKeyW(0x29, MAPVK_VSC_TO_VK)) }.is_ok();
-    if !claimed { message(hwnd, &format!("{} is already used by another program.", key_name()), MB_ICONERROR); }
+    if !claimed { message(hwnd, &format!("{} is already used by another program.", key_name())) }
     claimed
 }
 
@@ -514,7 +521,7 @@ fn toggle_drop_down(hwnd: HWND) {
             RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(command.as_ptr() as _), (command.len() as u32 + 1) * 2).ok()?;
             start_drop_down()
         });
-        if let Err(e) = on { message(hwnd, &format!("The drop-down terminal could not be turned on: {e}"), MB_ICONERROR); }
+        if let Err(e) = on { message(hwnd, &format!("The drop-down terminal could not be turned on: {e}")) }
     }
 }
 
@@ -524,7 +531,7 @@ fn finish(hwnd: HWND, after: After) {
         After::Menu => menu(hwnd),
         After::Paste => paste(hwnd),
         After::Update => update(hwnd),
-        After::Say(text) => { message(hwnd, &text, MB_ICONERROR); }
+        After::Say(text) => message(hwnd, &text),
         After::Show(how) => unsafe { let _ = ShowWindow(hwnd, how); },
         After::Move(r) => unsafe {
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -538,12 +545,10 @@ impl App {
         match msg {
             WM_NEWS => {
                 redraw(self.hwnd);
-                let mut after = After::Nothing;
                 for news in std::mem::take(&mut *NEWS.lock().unwrap()) {
-                    if let News::NotUpdated(why) = &news { after = After::Say(format!("The update was not installed. {why}")) }
                     self.news(news);
                 }
-                return after;
+                return After::Nothing;
             }
             WM_SIZE if wp.0 != SIZE_MINIMIZED as usize => {
                 let _ = self.gfx.resize(client(self.hwnd)); // out of memory: the old picture stays
@@ -574,7 +579,7 @@ impl App {
             },
             // it has no taskbar button to come back from
             WM_SYSCOMMAND if self.drop && wp.0 & 0xfff0 == SC_MINIMIZE as usize => return After::Show(SW_HIDE),
-            WM_LBUTTONDOWN if at.1 < bar_height(self.hwnd) => {
+            WM_LBUTTONDOWN if at.1 < bar_height(self.hwnd) || self.in_strip(at) => {
                 self.pressed = self.zone(at);
                 if let Some(Zone::Tab(i)) = self.pressed { self.show(i) }
             }
@@ -585,6 +590,7 @@ impl App {
                         Some(Zone::Close(i)) => self.close(i),
                         Some(Zone::New) => return self.open(),
                         Some(Zone::Update) => return After::Update,
+                        Some(Zone::Later) => self.news(News::Later),
                         _ => {}
                     }
                 }
@@ -613,7 +619,7 @@ impl App {
                 let _ = unsafe { ReleaseCapture() };
                 if self.moving.take().is_none() && !std::mem::take(&mut self.selecting) { self.report(self.pane(), 0, at, false); }
             }
-            WM_RBUTTONDOWN if at.1 >= bar_height(self.hwnd) => {
+            WM_RBUTTONDOWN if at.1 >= bar_height(self.hwnd) && !self.in_strip(at) => {
                 self.focus_at(at);
                 // as in Windows Terminal: copies what is selected, else pastes; Ctrl keeps the menu, as in PuTTY
                 if !self.report(self.pane(), 2, at, true) && !mods().ctrl && !self.copy() { return After::Paste }
@@ -634,8 +640,23 @@ impl App {
                 self.fit();
             }
             News::Theme(_) => {}
-            News::Update(release) => self.update = Some(release),
-            News::NotUpdated(_) => self.updating = false,
+            News::Update(release) => {
+                // the whole bar again only for a version not yet put off
+                if self.update.as_ref().is_none_or(|old| old.version != release.version) {
+                    (self.later, self.failed) = (false, None);
+                    dialog::say(self.hwnd, &format!("Version {} is ready. Control Shift U installs it, Control Shift L puts it off.", release.version));
+                }
+                self.update = Some(release);
+                self.strip();
+            }
+            News::Later => {
+                (self.later, self.failed) = (true, None);
+                self.strip();
+            }
+            News::NotUpdated(why) => {
+                (self.updating, self.later, self.failed) = (false, false, Some(why));
+                self.strip();
+            }
             News::Term(id, event) => {
                 // the pane may be closed by now
                 let Some(place) = self.tabs.iter().position(|t| t.panes.iter().any(|p| p.id == id)) else { return };
@@ -811,15 +832,41 @@ impl App {
         self.show(next);
     }
 
+    /// Shows or folds the bar; the panes give it its room.
+    fn strip(&mut self) {
+        let shown = self.update.is_some() && !self.later;
+        if shown != self.gfx.strip {
+            self.gfx.strip = shown;
+            self.fit();
+        }
+        redraw(self.hwnd);
+    }
+
+    fn in_strip(&self, at: (i32, i32)) -> bool {
+        self.gfx.strip && at.1 >= client(self.hwnd).1 as i32 - self.gfx.px(draw::STRIP)
+    }
+
     fn zone(&self, at: (i32, i32)) -> Option<Zone> {
-        draw::zone(at, client(self.hwnd).0 as i32, self.tabs.len(), self.update.is_some(), self.gfx.scale)
+        let (width, height) = client(self.hwnd);
+        if self.in_strip(at) { return draw::strip_zone(at, (width as i32, height as i32), self.gfx.scale) }
+        draw::zone(at, width as i32, self.tabs.len(), self.update.is_some() && self.later, self.gfx.scale)
     }
 
     fn paint(&mut self) {
         if unsafe { IsIconic(self.hwnd) }.as_bool() { return }
         let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
         let titles: Vec<&str> = self.tabs.iter().map(|t| t.pane().title.as_str()).collect();
-        let bar = Bar { tabs: &titles, active: self.active, focused: self.focused, maximized, hot: self.hot, update: self.update.as_ref().map(|_| if self.updating { "Updating…" } else { "Update" }) };
+        let heading = match (&self.failed, &self.update) {
+            (Some(_), _) => "Update not installed".to_string(),
+            (None, Some(release)) => format!("Version {} is ready", release.version),
+            _ => String::new(),
+        };
+        let strip = self.update.as_ref().filter(|_| !self.later).map(|release| {
+            let notes = self.failed.as_deref().unwrap_or(&release.notes);
+            (heading.as_str(), notes, if self.updating { "Updating…" } else { "Install and restart" })
+        });
+        let update = self.update.as_ref().filter(|_| self.later).map(|_| if self.updating { "Updating…" } else { "Update" });
+        let bar = Bar { tabs: &titles, active: self.active, focused: self.focused, maximized, hot: self.hot, update, strip };
         self.gfx.frame(&self.theme, &bar);
         let tab = &self.tabs[self.active];
         for pane in &tab.panes {
@@ -867,6 +914,8 @@ impl App {
         let count = self.tabs.len();
         match key {
             VK_T if m.ctrl && m.shift && !m.alt => return Some(self.open()),
+            VK_U if m.ctrl && m.shift && !m.alt && self.update.is_some() => return Some(After::Update),
+            VK_L if m.ctrl && m.shift && !m.alt && self.gfx.strip => self.news(News::Later),
             VK_W if m.ctrl && m.shift && !m.alt => self.close_pane(self.active, self.tab().focus),
             VK_OEM_PLUS if m.alt && m.shift && !m.ctrl => return Some(self.split(false)),
             VK_OEM_MINUS if m.alt && m.shift && !m.ctrl => return Some(self.split(true)),
@@ -1046,7 +1095,7 @@ fn paste(hwnd: HWND) {
     // without brackets the shell runs every line as it arrives
     if !bracketed && text.trim_end().contains('\n') {
         let question = format!("Paste {} lines? The shell runs each one as it arrives.", text.trim_end().lines().count());
-        if message(hwnd, &question, MB_OKCANCEL | MB_ICONWARNING) != IDOK { return }
+        if !confirm(hwnd, &question, 0) { return }
     }
     type_into(id, keys::paste(&text, bracketed));
 }
@@ -1062,21 +1111,24 @@ fn update(hwnd: HWND) {
         "Install Console Labs {}? You have {}.\n\nEvery Console Labs window closes, with the programs running in it, and a new one opens.",
         release.version, update::VERSION,
     );
-    if message(hwnd, &question, MB_OKCANCEL | MB_ICONQUESTION) != IDOK { return }
+    // Cancel has the focus: saying yes closes every terminal
+    if !confirm(hwnd, &question, 1) { return }
     with_app(|app| app.updating = true);
     redraw(hwnd);
     let window = hwnd.0 as isize;
     std::thread::spawn(move || tell(window, News::NotUpdated(update::install(&release))));
 }
 
-/// Looks for a newer version soon after the start and then once a day; without an answer, again in an hour.
+/// Looks for a newer version soon after the start and then once a day, and downloads it without a word; without an
+/// answer or the file, again in an hour. Once the file is here it is said once.
 fn watch_updates(hwnd: isize) {
     let mut wait = 5;
     loop {
         std::thread::sleep(Duration::from_secs(wait));
-        let found = update::check();
+        let found = update::check().and_then(|found| found.map(|release| update::download(&release).map(|()| release)).transpose());
         wait = if found.is_ok() { 24 * 3600 } else { 3600 };
-        if let Ok(Some(release)) = found { tell(hwnd, News::Update(release)) }
+        let Ok(Some(release)) = found else { continue };
+        tell(hwnd, News::Update(release));
     }
 }
 
@@ -1136,7 +1188,7 @@ fn menu(hwnd: HWND) {
         let ticked = if default == Some(true) { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, ticked | on(default.is_some()), DEFAULT, w!("Default ter&minal of Windows"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let version = newer.as_ref().map_or(format!("Console Labs {}", update::VERSION), |r| format!("&Update to {}", r.version));
+        let version = newer.as_ref().map_or(format!("Console Labs {}", update::VERSION), |r| format!("Install &version {}\tCtrl+Shift+U", r.version));
         let _ = AppendMenuW(menu, on(newer.is_some()), UPDATE, &HSTRING::from(version));
         let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
         let _ = DestroyMenu(menu);
@@ -1153,7 +1205,7 @@ fn menu(hwnd: HWND) {
         PASTE => paste(hwnd),
         THEME => edit_theme(hwnd),
         DROPS => toggle_drop_down(hwnd),
-        DEFAULT => if let Err(e) = handoff::toggle() { message(hwnd, &format!("The default terminal could not be changed: {e}"), MB_ICONERROR); },
+        DEFAULT => if let Err(e) = handoff::toggle() { message(hwnd, &format!("The default terminal could not be changed: {e}")) },
         UPDATE => update(hwnd),
         LABS => type_into(id, "labs\r".into()),
         n if n >= HOST => type_into(id, format!("ssh {}\r", hosts[n - HOST])),
@@ -1169,7 +1221,7 @@ fn theme_path() -> PathBuf {
 fn edit_theme(hwnd: HWND) {
     let path = theme_path();
     if !path.exists() && let Err(e) = std::fs::write(&path, config::DEFAULT_THEME) {
-        message(hwnd, &format!("{} could not be written: {e}", path.display()), MB_ICONERROR);
+        message(hwnd, &format!("{} could not be written: {e}", path.display()));
         return;
     }
     let quoted = HSTRING::from(format!("\"{}\"", path.display()));
@@ -1194,8 +1246,8 @@ fn watch_theme(hwnd: isize) {
 
 /// What Windows draws behind the window, and whether its own parts are dark or light.
 fn backdrop(hwnd: HWND, theme: &Theme) {
-    let b = theme.background;
-    let dark = (b.r as u32 * 3 + b.g as u32 * 6 + b.b as u32) < 1280;
+    let dark = dialog::is_dark(theme);
+    dialog::dark_menus(dark);
     let set = |attribute, value: u32| unsafe { let _ = DwmSetWindowAttribute(hwnd, attribute, &value as *const u32 as _, 4); };
     // the whole window, but counted from the bottom: with a top edge Windows shows its own buttons through ours
     let everywhere = MARGINS { cyBottomHeight: i16::MAX as i32, ..Default::default() };
@@ -1261,8 +1313,18 @@ fn window_size(grid: (usize, usize), cell: (i32, i32)) -> WindowSize {
     WindowSize { num_cols: grid.0 as u16, num_lines: grid.1 as u16, cell_width: cell.0 as u16, cell_height: cell.1 as u16 }
 }
 
-fn message(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("Console Labs"), style) }
+fn message(hwnd: HWND, text: &str) {
+    dialog::ask(hwnd, &theme(), text, &["OK"], 0);
+}
+
+/// OK or Cancel; `default` is the one Enter presses.
+fn confirm(hwnd: HWND, text: &str, default: usize) -> bool {
+    dialog::ask(hwnd, &theme(), text, &["OK", "Cancel"], default) == Some(0)
+}
+
+/// The theme as the file has it now.
+fn theme() -> Theme {
+    Theme::parse(&std::fs::read_to_string(theme_path()).unwrap_or_default())
 }
 
 /// A full path in System32, so nothing of the same name elsewhere can be started instead.
